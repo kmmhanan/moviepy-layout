@@ -1,7 +1,14 @@
-name: Publish to PyPI
+# Step 1: Build and validate pull requests and main without uploading.
+# Step 2: Check for a new static pyproject.toml version on main.
+# Step 3: Publish the Python package to PyPI.
+# Step 4: Create the tag and GitHub Release after publish succeeds.
+name: Python package pipeline
+run-name: ${{ github.event.head_commit.message || github.event.pull_request.title || github.ref_name }}
 
 on:
+  pull_request:
   push:
+    branches: [main]
     tags:
       - "v*.*.*"
   workflow_dispatch:
@@ -16,13 +23,67 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Step 1: Build and validate changes without uploading to PyPI.
+  test:
+    name: Build and validate package
+    if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+    uses: KMM-ZONE/open-flows/.github/workflows/publish-python.yml@v1
+    with:
+      python_version: "3.12"
+      run_tests: false
+      verify_tag: false
+      dry_run: true
+
+  # Step 2: Compare the static project version to existing release tags.
+  check_version:
+    if: ${{ github.ref == 'refs/heads/main' }}
+    uses: KMM-ZONE/open-flows/.github/workflows/check-version.yml@v1
+    with:
+      version_file: auto
+
+  # Step 3: Build and publish for a new main version, or publish a pushed tag.
+  # The reusable workflow builds distributions and validates them before upload.
   publish:
+    needs: [test, check_version]
+    if: ${{ always() && (github.ref_type == 'tag' || (github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.check_version.outputs.bumped == 'true')) }}
     permissions:
       contents: read
     uses: KMM-ZONE/open-flows/.github/workflows/publish-python.yml@v1
     with:
       python_version: "3.12"
       run_tests: false
+      verify_tag: ${{ github.ref_type == 'tag' }}
       dry_run: ${{ inputs.dry_run || false }}
     secrets:
       PYPI_API_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+
+  # Step 4: Tag the published version. GITHUB_TOKEN keeps the release in this run.
+  create_tag:
+    needs: [check_version, publish]
+    if: ${{ needs.publish.result == 'success' && github.ref == 'refs/heads/main' && needs.check_version.outputs.bumped == 'true' }}
+    permissions:
+      contents: write
+    uses: KMM-ZONE/open-flows/.github/workflows/manage-tag.yml@v1
+    with:
+      operation: create-tag
+      tag: ${{ needs.check_version.outputs.tag }}
+      sha: ${{ github.sha }}
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets:
+      token: ${{ secrets.GITHUB_TOKEN }}
+
+  # Step 5: Create the GitHub Release only after publish succeeds and the tag exists.
+  release:
+    needs: [publish, create_tag]
+    if: ${{ always() && needs.publish.result == 'success' && inputs.dry_run != true && (github.ref_type == 'tag' || needs.create_tag.outputs.created == 'true') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        uses: KMM-ZONE/open-flows/actions/github-release@v1
+        with:
+          tag: ${{ github.ref_type == 'tag' && github.ref_name || needs.create_tag.outputs.tag }}
+          version: ${{ needs.publish.outputs.version }}
+          title: moviepy-layout ${{ needs.publish.outputs.version }}
